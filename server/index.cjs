@@ -7,7 +7,7 @@ const { EventEmitter } = require('node:events');
 
 const { createJournal, errorDetails } = require('./diagnostics.cjs');
 const path = require('node:path');
-const VERSION = '1.0.9';
+const VERSION = '1.0.10';
 const PREPARERS = Symbol.for('silly-relay.preparers.v1');
 const preparers = () => globalThis[PREPARERS] instanceof Map ? globalThis[PREPARERS] : new Map();
 // Optional observer: existing reply transport/recovery owns generation unchanged.
@@ -105,6 +105,15 @@ function createRelay(overrides = {}) {
         }
         // Metadata only. Never log the body, character names, cookies or keys.
         console.log(`[Silly Relay] ${job.id.slice(0, 8)} ${state} (HTTP ${job.status || 'pending'}, ${job.size} bytes)`);
+    }
+    // Read-only recovery for a missed Verba completion callback. Owner + ticket
+    // must both match; this API cannot start/retry a generation.
+    function translationStatus(owner,ticket) {
+        if(!ID.test(String(ticket)))return {state:'missing'};
+        const job=[...jobs.values()].find(job=>job.owner===owner&&job.translationTicket===ticket);
+        if(!job)return {state:'missing'};
+        return {state:job.state,status:job.status,type:job.contentType,
+            body:job.state==='completed'&&!job.released?slice(job,0,job.size):Buffer.alloc(0)};
     }
     function cancel(job) {
         const upstream = job.upstream;
@@ -437,16 +446,22 @@ function createRelay(overrides = {}) {
         internalAgent.destroy();
         return journal?.flush();
     }
-    return { install, close };
+    return { install, close, translationStatus };
 }
 let relay;
+let translationRecovery;
 const info = { id: 'silly-relay', name: 'Silly Relay', description: 'Experimental server-owned, resumable AI requests' };
 async function init(router) {
     const routing = createRouting(path.join(__dirname, '..', 'notification-data'));
     globalThis[Symbol.for('silly-relay.notification-routing.v1')] = routing;
     relay = createRelay({ routing, journal: createJournal({ directory: path.join(__dirname, '..', 'diagnostic-data') }) });
+    translationRecovery={apiVersion:1,status:(owner,ticket)=>relay.translationStatus(owner,ticket)};
+    globalThis[Symbol.for('verba.relay-status.v1')]=translationRecovery;
     relay.install(router);
     console.log(`[Silly Relay] ${VERSION} loaded`);
 }
-async function exit() { await relay?.close(); }
+async function exit() {
+    if(globalThis[Symbol.for('verba.relay-status.v1')]===translationRecovery)delete globalThis[Symbol.for('verba.relay-status.v1')];
+    await relay?.close();
+}
 module.exports = { info, init, exit, createRelay, internalAddress };

@@ -91,8 +91,27 @@ async function fixture(t, limits = {}, network = {}) {
     const request = (path, init = {}) => fetch(base + '/api/plugins/silly-relay' + path, { ...init, headers: { ...AUTH, ...init.headers } });
     const start = async (jobId, body = {}, path = PATH) => request('/jobs', { method: 'POST', body: JSON.stringify({ id: jobId, path, body: JSON.stringify(body) }) });
     const get = async jobId => (await request(`/jobs/${jobId}`)).json();
-    return { base, request, start, get, calls };
+    return { base, request, start, get, calls, relay };
 }
+
+test('Verba can recover a lost completion by owner and ticket without regenerating',async t=>{
+    const observerKey=Symbol.for('verba.relay-observer');const previous=globalThis[observerKey];
+    let callbacks=0;
+    globalThis[observerKey]={apiVersion:1,complete(){callbacks++;throw Error('missed callback');}};
+    t.after(()=>{if(previous)globalThis[observerKey]=previous;else delete globalThis[observerKey];});
+    const f=await fixture(t),ticket=id(),jobId=id();
+    assert.equal((await f.start(jobId,{duration:40,testReply:'Recovered reply',__verba_server_ticket:ticket})).status,202);
+    assert.equal(f.relay.translationStatus('bob',ticket).state,'missing');
+    assert.equal(f.relay.translationStatus('alice',id()).state,'missing');
+    for(let i=0;i<100&&(await f.get(jobId)).state==='running';i++)await delay(10);
+    const recovered=f.relay.translationStatus('alice',ticket);
+    assert.equal(recovered.state,'completed');assert.match(recovered.body.toString(),/Recovered reply/);
+    assert.equal(callbacks,1);assert.equal(f.calls.length,1);
+    const final=await f.get(jobId);
+    await f.request(`/jobs/${jobId}/ack`,{method:'POST',body:JSON.stringify({cursor:final.bytes})});
+    const delivered=f.relay.translationStatus('alice',ticket);
+    assert.equal(delivered.state,'delivered');assert.equal(delivered.body.length,0);
+});
 
 test('five concurrent helpers bypass relay capacity while the main reply is relayed once', async t => {
     const f = await fixture(t, { perUserActive: 1 });
